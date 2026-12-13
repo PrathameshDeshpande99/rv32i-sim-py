@@ -1,93 +1,159 @@
-# RISC-V Assembly and Pipeline Simulation
+# RISC-V Processor Simulator
 
-Two independent Python tools for studying computer architecture. The **assembly parser and CPU model** show how RISC-V instructions are encoded and move through a pipeline. The **trace simulator** measures timing and memory behavior from recorded operations. It reads traces directly and runs its own pipeline.
+## Overview
 
-| Start here | Input | What to inspect |
-|---|---|---|
-| [Assembly parser and CPU model](#assembly-parser-and-cpu-model) | [Assembly programs](assembly_programs/) | Machine words, register dependencies and pipeline stages |
-| [Trace simulator](#trace-simulator) | [Workload traces](phase3_traces/) and [configuration](config/phase3_report_config.ini) | Cycles, stalls, IPC, cache activity and page faults |
+A **five-stage RISC-V CPU simulator built from scratch in pure Python**. The project follows an instruction from assembly source to a 32-bit machine word, through the pipeline, and into the register file or memory.
 
-Run the examples from the repository root. Both use the Python standard library and were tested with Python 3.14 on macOS.
+The central design question is **when can an instruction safely advance?** A register may still be waiting for a write, a memory access may occupy the next stage, or a taken branch may invalidate an instruction already fetched. The simulator models each of these decisions explicitly.
 
-## Assembly parser and CPU model
+[CPU architecture](#cpu-architecture) · [Pipeline control](#pipeline-control) · [Quickstart](#quickstart) · [Independent trace simulator](docs/trace-simulator.md)
 
-The [parser](src/Convertor.py) converts assembly into structured instructions. The [assembler](src/Assembler.py) encodes them as 32-bit words. The [CPU model](src/cpu.py) defines a five-stage pipeline for an RV32I-style instruction set.
+---
+
+## Preview
 
 ```mermaid
 flowchart LR
-    IF[Fetch] --> RF[Decode / register read] --> EX[Execute] --> MEM[Memory] --> WB[Write back]
+    IF["IF · Fetch"] -->|IF/RF| RF["RF · Decode & read"]
+    RF -->|RF/EX| EX["EX · Execute"]
+    EX -->|EX/MEM| MEM["MEM · Memory"]
+    MEM -->|MEM/WB| WB["WB · Write back"]
+    WB -. register update .-> R[(Register file)]
+    R -. operands .-> RF
+    RF -. taken branch .-> IF
+    classDef stage fill:#153353,stroke:#5895c7,color:#fff
+    classDef state fill:#115e59,stroke:#2dd4bf,color:#fff
+    class IF,RF,EX,MEM,WB stage
+    class R state
 ```
 
-### Assemble a register dependency
+*The four interstage buffers hold work in progress. Register writes and branch decisions feed back into earlier stages.*
 
-In [test_raw.asm](assembly_programs/test_raw.asm), the final addition reads both registers written by the preceding instructions. This is a read-after-write hazard if either result is still in the pipeline.
+Consider the three instructions in [test_raw.asm](assembly_programs/test_raw.asm). Both inputs to the final addition come from earlier instructions.
 
-| Assembly | Encoded word | Operation |
+| Assembly | Machine word | x1 | x2 | x3 |
+|---|---|---:|---:|---:|
+| `addi x1, x0, 5` | `0x00500093` | 5 | 0 | 0 |
+| `addi x2, x0, 3` | `0x00300113` | 5 | 3 | 0 |
+| `add x3, x1, x2` | `0x002081b3` | 5 | 3 | **8** |
+
+*Register values after each write-back, measured by stepping through the stages one instruction at a time. [Reproduce the walkthrough](#quickstart).*
+
+---
+
+## CPU architecture
+
+### 1. From assembly to instruction memory
+
+The [parser](src/Convertor.py) reads assembly source, the [assembler](src/Assembler.py) encodes instruction fields, and the [loader](src/instruction_loader.py) returns fixed-width words. The [CPU](src/cpu.py) places successive words four bytes apart in byte-addressable memory.
+
+The processor uses an **RV32I subset** with project-specific branch and jump encoding. The decoder covers the following operations.
+
+| Group | Instructions | Datapath |
 |---|---|---|
-| `addi x1, x0, 5` | `0x00500093` | Set x1 to 5 |
-| `addi x2, x0, 3` | `0x00300113` | Set x2 to 3 |
-| `add x3, x1, x2` | `0x002081b3` | Add x1 and x2 into x3 |
+| Arithmetic | `add`, `sub`, `addi` | Register or immediate operand → ALU → register |
+| Memory | `lw`, `sw` | Base register + signed offset → word address |
+| Conditional branches | `beq`, `bne`, `blt`, `bge` | Register comparison → next fetch address |
+| Jump | `jal` | Unconditional control transfer |
 
-```sh
-PYTHONPATH=src python3 -c 'from instruction_loader import load_instructions; print([hex(i.value) for i in load_instructions("test_raw")[:3]])'
+### 2. Inside the five stages
+
+| Stage | What happens to an instruction |
+|---|---|
+| **IF** · Fetch | Convert the instruction index to a byte address with `PC × 4`. Fetch the word and record the access latency. |
+| **RF** · Decode and register read | Extract the opcode, function fields and register indices. Read operands, generate control signals and evaluate branches. |
+| **EX** · Execute | Select a register or signed immediate as the second ALU input. Compute an arithmetic result or effective address and initiate data access. |
+| **MEM** · Memory | Select the loaded word or ALU result for write-back. A store carries its data separately and skips register write-back. |
+| **WB** · Write-back | Update the destination register when the instruction's `doWB` flag is set. |
+
+One detail matters for stores. In `sw x20, 4(x5)`, the ALU needs **x5 + 4** while memory needs **the value in x20**. The execute stage reconstructs the split offset from the instruction and preserves the store data in a separate buffer field.
+
+### 3. Registers, memory and caches
+
+The [register file](src/registers.py) contains 32 registers of 32 bits each. The [memory model](src/memory.py) stores words in big-endian byte order. The [processor configuration](src/processor_config.py) defines separate instruction and data caches backed by a shared L2.
+
+| CPU configuration | Capacity | Associativity | Replacement | Latency |
+|---|---:|---:|---|---:|
+| L1 instruction | 8 B | 2-way | LRU | 1 cycle |
+| L1 data | 8 B | 2-way | LRU | 1 cycle |
+| L2 | 32 B | 8-way | Random | 5 cycles |
+| Main memory | 4 KiB default | — | — | 20 cycles |
+
+---
+
+## Pipeline control
+
+The [pipeline controller](src/pipeline.py) checks dependencies, updates each buffer's remaining cycles, then processes stages **from write-back toward fetch**. This ordering lets an older instruction free a buffer before a younger instruction tries to enter it in the same cycle.
+
+### Data hazards
+
+In the preview, `add x3, x1, x2` needs two results. Before register read, the controller compares the source fields with pending destinations in **RF/EX**, **EX/MEM** and **MEM/WB**. A matching write to a nonzero register holds the addition in IF/RF while older instructions continue. The addition can proceed only after both dependencies clear.
+
+### Control hazards
+
+The [loop example](assembly_programs/loop_test.asm) decrements x1 and branches back with `bne x1, x0, loop1`. The branch first needs the updated counter. Once the comparison resolves, a taken branch clears the sequential instruction in IF/RF and redirects the program counter. The redirect accounts for whether fetch advanced in that cycle.
+
+### Structural hazards
+
+A stage can finish its own work while the next buffer is still occupied. For example, a long memory access can hold EX/MEM, preventing the next ALU result from advancing. The controller checks **both readiness and destination availability** before moving an instruction. That delay can propagate back to fetch.
+
+---
+
+## Quickstart
+
+The simulator uses the **Python standard library**. No third-party packages are required for these examples.
+
+Start Python in the [src](src/) directory and run the following snippet. It assembles the preview program, supplies each word directly to the decode stage and shares one register file across all three instructions.
+
+```python
+from instruction_loader import load_instructions
+from pipeline import Pipeline
+from registers import Registers
+from alu import ALU
+from utils import bit5
+
+registers = Registers()
+for word in load_instructions("test_raw")[:3]:
+    pipe = Pipeline()
+    pipe.IF_RF_Buffer["instruction"] = word
+    pipe.rf_stage(registers)
+    pipe.ex_stage(ALU())
+    pipe.mem_stage()
+    pipe.wb_stage(registers)
+    print(f"{word.value:#010x}", [registers.read(bit5(i)).value for i in (1, 2, 3)])
 ```
 
-The [loader](src/instruction_loader.py) writes a binary listing to `debug/test_raw_binary.txt` and appends four no-ops by default. The command prints the first three words without leading zeros. An import-time conversion in the parser may report a missing input file before the requested program assembles.
-
-**Execution status.** Assembly works independently. Full CPU execution currently stops during initialization because the CPU and cache constructor signatures differ. The [pipeline implementation](src/pipeline.py) and [instruction tests](tests/test_sim.py) describe the intended execution behavior.
-
-## Trace simulator
-
-The [trace engine](src/trace_simulator.py) tracks register dependencies, stage availability and operation latencies cycle by cycle. Memory operations use the [virtual memory model](src/virtual_memory.py) and [cache hierarchy](src/cache.py).
-
-### Replay a sample
-
-Run the first 1,000 instructions of a bundled workload.
-
-```sh
-sample=$(mktemp)
-head -n 1000 phase3_traces/trace01.trace > "$sample"
-python3 -m src.main --trace "$sample" --config config/phase3_report_config.ini
-```
-
-Expect **1,000 instructions retired in 60,898 simulated cycles**. The report also shows instructions per cycle (IPC), stalls, address translation costs and L1 data cache activity.
-
-To replay the complete workload, replace `"$sample"` with `phase3_traces/trace01.trace`. The [results log](all_results.txt) contains reports for all ten [bundled traces](phase3_traces/).
-
-### Experiment — How many translations fit?
-
-The sample accesses eight virtual pages. A data translation lookaside buffer (DTLB) caches recent virtual-to-physical page translations. What happens when it can hold only four entries?
-
-Run this in the same shell to repeat the sample with a temporary copy of the [configuration](config/phase3_report_config.ini).
-
-```sh
-small=$(mktemp)
-sed 's/dtlb_entries = 16/dtlb_entries = 4/' config/phase3_report_config.ini > "$small"
-python3 -m src.main --trace "$sample" --config "$small"
-```
-
-| DTLB entries | Hits | Misses | Page faults | Translation penalty (cycles) | Total cycles | IPC |
-|---:|---:|---:|---:|---:|---:|---:|
-| 16 | 492 | 8 | 8 | 972 | 60,898 | 0.0164 |
-| 4 | 0 | 500 | 8 | 5,400 | 65,326 | 0.0153 |
-
-With 16 entries, all 492 accesses after the first eight hit in the DTLB. With four entries, every access required a page walk. The pages stayed resident in both runs, so the **4,428 extra cycles** came from repeated address translation while the page fault count stayed at eight.
-
-### Trace format
-
-Each line represents one operation. In this example, the addition needs the value loaded into `x5`, so the simulator must account for a read-after-write dependency.
+The final three lines show the machine word followed by the values of x1, x2 and x3.
 
 ```text
-L 0x10000000 x5
-ADD x6 x5 x4
-MUL x8 x6 x5
-S 0x10001000 x8
+0x00500093 [5, 0, 0]
+0x00300113 [5, 3, 0]
+0x002081b3 [5, 3, 8]
 ```
 
-Loads and stores take a hexadecimal address followed by a destination or source register, respectively. Arithmetic operations take the destination first, then two sources.
+This walkthrough isolates the datapath. It bypasses instruction fetch, overlapping execution and cache timing. The loader also writes a [binary listing](debug/test_raw_binary.txt).
+
+<details>
+<summary>Current integration limitations</summary>
+
+The parser attempts to convert `text_input.txt` at import time. If that file is absent, it prints a missing-file message before loading the requested program.
+
+Full execution through `CPU()` currently stops at cache initialization. The cache interface expects a virtual memory argument and returns separate translation and cache latencies for data accesses. The CPU and pipeline still use the earlier interface.
+
+</details>
+
+---
+
+## Independent trace simulator
+
+The [trace simulator](src/trace_simulator.py) runs its own pipeline over recorded operations. It takes a trace and an INI file directly, bypassing the assembly parser and CPU model.
+
+[Replay a workload and compare DTLB sizes](docs/trace-simulator.md) · [View reports for all ten traces](all_results.txt)
+
+---
 
 ## Authors
 
-[Prathamesh Vijay Deshpande](https://github.com/PrathameshDeshpande99) and [Sarang Mittal](https://github.com/sm2909) built these tools for their Computer Organization and Architecture course.
+[Prathamesh Vijay Deshpande](https://github.com/PrathameshDeshpande99) and [Sarang Mittal](https://github.com/sm2909) developed this project for their Computer Organization and Architecture course.
 
-[Development notes](docs/development-notes.md)
+[Development notes](docs/development-notes.md) · [Instruction tests](tests/test_sim.py) · [Bubble sort example](assembly_programs/bubble_sort.txt)
