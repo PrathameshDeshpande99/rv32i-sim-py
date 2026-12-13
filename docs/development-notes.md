@@ -30,4 +30,3 @@
 
 #### Discussion:
 - We split our work and decided who will work on what, earlier we decided that Prathaemsh will take care of Assembler, IF, WB and Sarang will take care of ID/RF, EXE, ME, but later sarang proposed that he wants to take IF and WB himself, Prathamesh was ok with it but he always told sarang if he is overwhelmed by the work he can always give some more work to Prathamesh to which he used to reply my main work will come in phase 2...
-
