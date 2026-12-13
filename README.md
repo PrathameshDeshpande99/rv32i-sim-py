@@ -1,43 +1,74 @@
-# Arguably The greatest simulator for RISC-V Superscalar processors that you can find.
+# RISC-V Processor Simulator
 
-ISA: RV-32I
+A Python simulator for studying how register dependencies, cache accesses and virtual memory affect a five-stage processor pipeline. The project includes an RV32I-style assembler and CPU model, plus a trace simulator for repeatable performance experiments.
 
-## Instructions to run:
-- write your assembly code in assembly_programs/ in a txt file
-- cd to src directory
-- run the command: `python3 main.py bubble_sort 1`
-- format of above command: `python3 main.py <file name> <clock cycle time in ms>`
+[Run a trace](#quick-start) · [Compare TLB sizes](#experiment-how-many-translations-fit) · [Browse results](all_results.txt) · [Explore the source](#architecture)
 
-### Contributors (same for all dates):
-- 1. Prathamesh Vijay Deshpande
-- 2. Sarang Mittal
+## Quick start
 
-### Note: Prathamesh and Sarang are good friends and sometimes we discuss and switch from academics to fun stuff knowingly/unknowingly during chit-chating so we don't remember everything that we discussed and excat dates and time of when we meet and chatted about project so the given data is bound to some errors wrt date, but its completely honest and not AI generated and we have tried our best cover as much formal information we remember discussing :) 
+From the repository root, run the first 1,000 instructions of a bundled workload. Trace replay uses the Python standard library. The commands below were tested with Python 3.14 on macOS.
 
+```sh
+sample=$(mktemp)
+head -n 1000 phase3_traces/trace01.trace > "$sample"
+python3 -m src.main --trace "$sample" --config config/phase3_report_config.ini
+```
 
-## Date-8/2/2026
+Expect **1,000 instructions retired in 60,898 simulated cycles**. The report also shows instructions per cycle (IPC), stalls, address translation costs and L1 data cache activity.
 
-#### Discussion:
-- We decide that we won't be following the exact way for SB and J type instructions where the immediate value is of 13 and 21 bits respectively in RISC-V which is very confusing where they are ignoring the end 0, and considering values from 12-1 so instead we made our immediate of 12 and 20 bits respectively and we are considering all the bits from 11 to 0 of the offset value. Fixed one more critical bug in branch switching.
-- we got another critical bug in the immediates of the branch and jump instruction caused due to solving the previous critical bug, so needed to fix that, it was  
-- config file is yet to be made and it seems difficult, weather it would be completed by today
-- integration of the Assembler with the rest of the pipeline 
-- creating this MOM file :)
-- documentation is yet to be done code is tuff to understand for outside person, 
-- And so on much more...
+To replay the complete workload, replace `"$sample"` with `phase3_traces/trace01.trace`. The [results log](all_results.txt) contains reports for all ten [bundled traces](phase3_traces/).
 
-## Date- 27/2/2026
+## Experiment: How many translations fit?
 
- Discussion: 
-- something imp, cool stuff which I forgot while making this MOM :( 
+The sample accesses eight virtual pages. A data translation lookaside buffer (DTLB) caches recent virtual-to-physical page translations. What happens when it can hold only four entries?
 
-## Date- 22/2/2026 
+Run this in the same shell to repeat the sample with a temporary copy of the [configuration](config/phase3_report_config.ini).
 
-#### Discussion: 
-- Machine is BIG ENDIAN 
+```sh
+small=$(mktemp)
+sed 's/dtlb_entries = 16/dtlb_entries = 4/' config/phase3_report_config.ini > "$small"
+python3 -m src.main --trace "$sample" --config "$small"
+```
 
-## Date- 16/2/2026
+| DTLB entries | Hits | Misses | Page faults | Translation penalty (cycles) | Total cycles | IPC |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 492 | 8 | 8 | 972 | 60,898 | 0.0164 |
+| 4 | 0 | 500 | 8 | 5,400 | 65,326 | 0.0153 |
 
-#### Discussion: 
-- We split our work and decided who will work on what, earlier we decided that Prathaemsh will take care of Assembler, IF, WB and Sarang will take care of ID/RF, EXE, ME, but later sarang proposed that he wants to take IF and WB himself, Prathamesh was ok with it but he always told sarang if he is overwhelmed by the work he can always give some more work to Prathamesh to which he used to reply my main work will come in phase 2...
+With 16 entries, all 492 accesses after the first eight hit in the DTLB. With four entries, every access required a page walk. The pages stayed resident in both runs, so the **4,428 extra cycles** came from repeated address translation while the page fault count stayed at eight.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    IF[Fetch] --> RF[Decode / register read] --> EX[Execute] --> MEM[Memory] --> WB[Write back]
+    MEM --> VM[Address translation] --> L1[L1 data cache] --> RAM[Main memory]
+```
+
+| Component | What to explore |
+|---|---|
+| [Assembler](src/Assembler.py) and [CPU](src/cpu.py) | Follow assembly instructions into the processor model and inspect [instruction tests](tests/test_sim.py). |
+| [Pipeline](src/pipeline.py) | Trace register operands and results through the buffers between stages. |
+| [Trace simulator](src/trace_simulator.py) | See how pending register writes and busy stages stall later instructions. |
+| [Virtual memory](src/virtual_memory.py) and [cache](src/cache.py) | Follow a memory access through translation, page replacement and cache lookup. |
+
+The command-line entry point currently runs trace replay. The [assembly examples](assembly_programs/) use a separate instruction format. Passing a program name alone does not launch the CPU model.
+
+### Trace format
+
+Each line represents one operation. In this example, the addition needs the value loaded into `x5`, so the simulator must account for a read-after-write dependency.
+
+```text
+L 0x10000000 x5
+ADD x6 x5 x4
+MUL x8 x6 x5
+S 0x10001000 x8
+```
+
+Loads and stores take a hexadecimal address followed by a destination or source register, respectively. Arithmetic operations take the destination first, then two sources.
+
+## Authors
+
+[Prathamesh Vijay Deshpande](https://github.com/PrathameshDeshpande99) and [Sarang Mittal](https://github.com/sm2909) built this simulator for their Computer Organization and Architecture course.
+
+[Development notes](docs/development-notes.md)
